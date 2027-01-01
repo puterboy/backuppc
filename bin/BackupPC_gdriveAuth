@@ -531,7 +531,8 @@ sub codeFromAddress
         $value{$name} = $value;
     }
     return (undef, "That is not the address of the final page.")     if ( !defined($value{state}) );
-    return (undef, "That address is from another sign-in.  Open the newest address shown above.")       if ( $value{state} ne $state );
+    return (undef, "That address is from another sign-in.  Open the newest address shown above.")
+      if ( $value{state} ne $state );
     return (undef, "Google reported '" . text($value{error}) . "'.") if ( defined($value{error}) );
     return (undef, "That address is incomplete.")                    if ( ($value{code} // "") eq "" );
     return ($value{code}, undef);
@@ -545,7 +546,7 @@ sub answerBrowser
 {
     my($browser, $label, $code, $problem) = @_;
     my($status, $text) =
-        defined($code)        ? ("200 OK", "Google approved the $label sign-in. Close this page and return to the program.")
+        defined($code)        ? ("200 OK", "Google approved the $label sign-in. Now return to the program.")
       : $problem =~ /^Google/ ? ("200 OK", "The $label sign-in failed. Return to the program for the reason.")
       :                         ("404 Not Found", "Not found.");
 

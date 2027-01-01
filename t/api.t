@@ -177,6 +177,55 @@ subtest "folders by path" => sub {
     like($api->error->{message}, qr{no folder '/Nope'}, "message");
 };
 
+subtest "listings" => sub {
+    my $page = sub { my($next, @ids) = @_; return [200, {files => [map { {id => $_} } @ids], nextPageToken => $next}] };
+    my $ids = sub { return join(" ", map { $_->{id} } @{$_[0] || []}) };
+
+    my($api, $http) = api(token(), $page->("T1", 1, 2), $page->("T2"), $page->(undef, 3));
+    my $items = $api->list("x", "S", "id", resourceKeys => {b => "k2", a => "k1"});
+    is($ids->($items), "1 2 3", "all pages, also after an empty one");
+    my @sent = $http->sent;
+    like($sent[2]{url}, qr/pageToken=T1/, "position sent");
+    is($sent[3]{options}{headers}{"X-Goog-Drive-Resource-Keys"}, "a/k1,b/k2", "resource keys sent with each page");
+    unlike($sent[1]{url}, qr/resourceKeys/, "and not in the address");
+
+    ($api) = api(token(), $page->("T1", 1, 2), $page->(undef, 3));
+    is($ids->($api->list("x", "S", "id", keep => sub { $_[0]{id} != 2 })), "1 3", "selected items");
+
+    ($api) = api(token(), $page->("T1", 1), apiError(400, "invalid"), $page->("T1", 1), $page->(undef, 2));
+    is($ids->($api->list("x", "S", "id")), "1 2", "stale position: started again, nothing twice");
+    is(scalar(@log), 1, "and logged");
+    ($api) = api(token(), ($page->("T1", 1), apiError(400, "invalid")) x 3);
+    ok(!$api->list("x", "S", "id"), "but not for ever");
+    ($api) = api(token(), apiError(400, "invalid"));
+    ok(!$api->list("x", "S", "id"), "a bad request is not repeated");
+
+    ($api) = api(token(), $page->("T1", 1), apiError(404, "notFound"));
+    ok(!$api->list("x", "S", "id"), "an error on a later page: no partial result");
+    ($api) = api(token(), [200, {files => [{id => 1}], incompleteSearch => JSON::PP::true}]);
+    ok(!$api->list("x", "S", "id"), "an incomplete search fails");
+    is($api->error->{action}, "stop", "and stops the run");
+
+    ($api, $http) = api(token(), [200, {startPageToken => "P"}], [200, {changes => [{fileId => "x"}]}]);
+    is($api->changesSince($api->changePosition, "id")->[0]{fileId}, "x", "changes");
+    like(($http->sent)[2]{url}, qr/pageToken=P/, "since the position");
+};
+
+subtest "compressed answers" => sub {
+    require Compress::Zlib;
+    my $packed = Compress::Zlib::memGzip('{"user": {"emailAddress": "a@b"}}');
+    my %gzip   = ("content-encoding" => "gzip");
+    my($api, $http) = api(token(), [200, $packed, \%gzip]);
+    is($api->account->{emailAddress}, "a\@b", "unpacked");
+    is(($http->sent)[1]{options}{headers}{"Accept-Encoding"}, "gzip", "asked for");
+    ($api) = api(token(), [200, substr($packed, 0, 20), \%gzip], [200, {user => {}}]);
+    ok($api->account, "a damaged one is requested again");
+    my $error = Compress::Zlib::memGzip('{"error": {"message": "M", "errors": [{"reason": "notFound"}]}}');
+    ($api) = api(token(), [404, $error, \%gzip]);
+    $api->account;
+    is($api->error->{reason}, "notFound", "errors are unpacked too");
+};
+
 subtest "no secrets in messages" => sub {
     foreach my $answer ( [599, "Timed out"], apiError(500, "backendError"), [400, {error => "invalid_grant"}] ) {
         my($api) = api(token(), ($answer) x 4);

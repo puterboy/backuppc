@@ -48,6 +48,7 @@ package BackupPC::Xfer::GDrive::API;
 use strict;
 use warnings;
 
+use Compress::Zlib ();
 use Digest::SHA qw(sha256);
 use HTTP::Tiny;
 use MIME::Base64 qw(encode_base64url);
@@ -83,6 +84,11 @@ use constant TOKEN_MARGIN => 120;
 # The status that HTTP::Tiny reports if there was no usable answer
 #
 use constant NO_ANSWER => 599;
+
+#
+# How often a listing starts again if Google rejects its page token
+#
+use constant MAX_LIST_RESTARTS => 2;
 
 #
 # Files with the certificates of the public authorities, on common systems
@@ -393,7 +399,7 @@ sub firstItems
     my($api, $folderId, $limit) = @_;
     my $reply = $api->_get(
         "Listing Drive folder '$folderId'", "files",
-        q                         => _quote($folderId) . " in parents and trashed = false",
+        q                         => quote($folderId) . " in parents and trashed = false",
         orderBy                   => "folder,name",
         pageSize                  => $limit,
         fields                    => "files(id,name,mimeType)",
@@ -419,11 +425,11 @@ sub folderByPath
     foreach my $name ( grep { $_ ne "" } split(m{/}, $path) ) {
         my $reply = $api->_get(
             "Looking for Drive folder '$done/$name'", "files",
-            q => _quote($folder->{id})
+            q => quote($folder->{id})
               . " in parents and name = "
-              . _quote($name)
+              . quote($name)
               . " and mimeType = "
-              . _quote(FOLDER_TYPE)
+              . quote(FOLDER_TYPE)
               . " and trashed = false",
             orderBy  => "createdTime",
             pageSize => 1000,
@@ -444,6 +450,116 @@ sub folderByPath
     return $folder;
 }
 
+#
+# Return all items that match a Drive search, as a list of metadata.
+#
+# $what describes the listing in messages, and $fields names the metadata to
+# get for each item.  Options:
+#
+#   orderBy       sort order
+#   resourceKeys  {ID => key} of the folders in the search that need one
+#   keep          function that returns true for the items to return; without
+#                 it, all are returned.  It saves memory in a long listing.
+#
+# A listing is complete or it fails, because a missing item would look like
+# a deleted one.
+#
+sub list
+{
+    my($api, $what, $search, $fields, %options) = @_;
+
+    return $api->_pages(
+        $what, "files", "files",
+        [
+            q                         => $search,
+            pageSize                  => 1000,
+            fields                    => "nextPageToken,incompleteSearch,files($fields)",
+            supportsAllDrives         => "true",
+            includeItemsFromAllDrives => "true",
+            $options{orderBy} ? (orderBy => $options{orderBy}) : (),
+        ],
+        resourceKeys => $options{resourceKeys},
+        keep         => $options{keep}
+    );
+}
+
+#
+# Return the position in Drive's list of changes at this moment, for
+# changesSince()
+#
+sub changePosition
+{
+    my($api) = @_;
+    my $reply = $api->_get("Reading the change position", "changes/startPageToken", supportsAllDrives => "true")
+      || return;
+
+    return $reply->{startPageToken} if ( defined($reply->{startPageToken}) );
+    return $api->_fail("stop", "noChangePosition", 200, "Reading the change position failed: Google sent none.");
+}
+
+#
+# Return the changes since a position, as a list of
+# {fileId => ..., removed => ..., file => {$fields}}.
+# A deleted item has no {file}.
+#
+sub changesSince
+{
+    my($api, $position, $fields) = @_;
+
+    return $api->_pages(
+        "Reading the changes during this backup",
+        "changes", "changes",
+        [
+            pageSize                  => 1000,
+            fields                    => "nextPageToken,changes(fileId,removed,file($fields))",
+            includeRemoved            => "true",
+            supportsAllDrives         => "true",
+            includeItemsFromAllDrives => "true",
+        ],
+        firstToken => $position
+    );
+}
+
+#
+# Read all pages of a listing and return the items in $field together.
+# Options are "resourceKeys" and "keep", as in list(), and "firstToken".
+#
+sub _pages
+{
+    my($api, $what, $path, $field, $params, %options) = @_;
+    my $keep       = $options{keep} || sub { 1 };
+    my $firstToken = $options{firstToken};
+    my @keys       = %{$options{resourceKeys} || {}} ? (resourceKeys => $options{resourceKeys}) : ();
+
+    for ( my $restart = 0 ; ; $restart++ ) {
+        my($token, @items) = ($firstToken);
+        my $reply;
+        do {
+            $reply = $api->_get(
+                $what, $path,
+                @$params, @keys, defined($token) ? (pageToken => $token) : ()
+            );
+            if ( $reply && $reply->{incompleteSearch} ) {
+                return $api->_fail("stop", "incompleteSearch", 200,
+                    "$what failed: Google could not search everything.\nTo fix: try again later.");
+            }
+            if ( $reply ) {
+                push(@items, grep { $keep->($_) } @{$reply->{$field} || []});
+                $token = $reply->{nextPageToken};
+            }
+        } while ( $reply && defined($token) );
+        return \@items if ( $reply );
+
+        #
+        # A page token can go stale in the middle.  The pages read so far
+        # might not fit a new one, so start from the first page.
+        #
+        my $isStale = $api->{error}{status} == 400 && defined($token) && $token ne ($firstToken // "");
+        return if ( !$isStale || $restart >= MAX_LIST_RESTARTS );
+        $api->{log}->("$what: Google rejected the position in the listing; starting it again");
+    }
+}
+
 ###########################################################################
 # Sending requests
 ###########################################################################
@@ -452,18 +568,24 @@ sub folderByPath
 # Send a request to the Drive API and return the decoded answer.
 #
 # $what describes it in messages.  The access token goes only to API_URL.
+# The parameter "resourceKeys" is a hash, {ID => key}, and is sent as a header.
 #
 sub _get
 {
-    my($api, $what, $path, @params) = @_;
-    my $url = API_URL . $path . (@params ? "?" . $api->{http}->www_form_urlencode([map { _bytes($_) } @params]) : "");
+    my($api, $what, $path, %params) = @_;
+    my %headers = ("Accept-Encoding" => "gzip");
+    if ( my $keys = delete($params{resourceKeys}) ) {
+        $headers{"X-Goog-Drive-Resource-Keys"} = join(",", map { "$_/$keys->{$_}" } sort(keys(%$keys)));
+    }
+    my $query = $api->{http}->www_form_urlencode({map { _bytes($_) } %params});
+    my $url = API_URL . $path . ($query eq "" ? "" : "?$query");
 
     #
     # Google can end a login early.  If so, get a new access token, once.
     #
     foreach my $try ( 1, 2 ) {
         my $token = $api->_accessToken() || return;
-        my $reply = $api->_request($what, "GET", $url, {headers => {Authorization => "Bearer $token"}});
+        my $reply = $api->_request($what, "GET", $url, {headers => {%headers, Authorization => "Bearer $token"}});
         return $reply if ( $reply || $api->{error}{status} != 401 );
         delete($api->{accessToken});
     }
@@ -481,6 +603,7 @@ sub _request
 
     for ( my $try = 0 ; ; $try++ ) {
         my $response = $api->{http}->request($method, $url, $options);
+        _unpack($response);
         if ( $response->{success} ) {
             my $reply = eval { $api->{json}->decode($response->{content}) };
             return $reply if ( ref($reply) eq "HASH" );
@@ -508,6 +631,21 @@ sub _request
         $api->{log}->(sprintf("%s: %s; trying again in %.0f s", $what, $detail || $reason, $wait));
         $api->{sleep}->($wait);
     }
+}
+
+#
+# Unpack an answer that was sent compressed, which HTTP::Tiny does not do.
+# Damaged data is left as it is, and then fails as an incomplete answer.
+#
+sub _unpack
+{
+    my($response) = @_;
+
+    return if ( lc(($response->{headers} || {})->{"content-encoding"} // "") ne "gzip" );
+    my $packed = $response->{content};    # memGunzip() changes its argument
+    my $content = Compress::Zlib::memGunzip($packed);
+    $response->{content} = $content if ( defined($content) );
+    return;
 }
 
 #
@@ -590,7 +728,7 @@ sub _oneLine
 #
 # Quote a value for a Drive search
 #
-sub _quote
+sub quote
 {
     my($value) = @_;
 
