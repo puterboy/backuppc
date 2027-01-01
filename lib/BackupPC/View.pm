@@ -117,17 +117,50 @@ sub dirNotDeleted
     return 1;
 }
 
+#
+# Return the attributes of a hardlinked file, which are stored by inode.
+# If there are none in backup $m->{backups}[$i], returns $a.
+#
+# We don't use BackupPC::XS::AttribCache here, since that can write to the
+# pool: attributes with an xattr name that isn't 0x0 terminated (stored by
+# BackupPC::XS < 0.60) are rewritten when the cache is flushed.  The new
+# pool file isn't reference counted, so it would be deleted later.
+#
 sub hardLinkGet
 {
     my($m, $a, $i) = @_;
+    my $inode = $a->{inode};
 
-    if ( !$m->{attribCache}[$i] ) {
-        $m->{attribCache}[$i] =
-          BackupPC::XS::AttribCache::new($m->{host}, $m->{backups}[$i]{num}, "", $m->{backups}[$i]{compress});
+    #
+    # The inodes are split into 128 * 128 files by bits 10 to 23.  This has
+    # to match inodePath() in bpc_attribCache.c.
+    #
+    my $dir  = sprintf("inode/%02x", ($inode >> 17) & 0x7f);
+    my $file = sprintf("attrib%02x", ($inode >> 10) & 0x7f);
+
+    my $cache = $m->{inodeCache}[$i] ||= {};
+    my $attr  = $cache->{"$dir/$file"};
+    if ( !$attr ) {
+        my $path = "$m->{topDir}/pc/$m->{host}/$m->{backups}[$i]{num}/$dir";
+
+        $attr = BackupPC::XS::Attrib::new($m->{backups}[$i]{compress});
+        if ( !$attr->read($path, $file) ) {
+            push(@{$m->{error}}, "Can't read attribute file $file in $path\n");
+        }
+        %$cache = () if ( keys(%$cache) >= 380 );
+        $cache->{"$dir/$file"} = $attr;
     }
-    my $newAttrib = $m->{attribCache}[$i]->getInode($a->{inode});
+
+    #
+    # The entries are named by the inode in hex, least-significant byte first
+    #
+    my $name = "";
+    do {
+        $name .= sprintf("%02x", $inode & 0xff);
+        $inode >>= 8;
+    } while ( $inode );
+    my $newAttrib = $attr->get($name);
     return $a if ( !$newAttrib );
-    $newAttrib = {%$newAttrib};
     $newAttrib->{name} = $a->{name};
     return $newAttrib;
 }
@@ -327,12 +360,12 @@ sub dirCache
                 }
             }
             #
-            # Also include deleted files
+            # Also include deleted files, unless a later backup has the file again
             #
             if ( defined($attr) ) {
                 my $a = $attr->get;
                 foreach my $fileUM ( keys(%$a) ) {
-                    next if ( $a->{$fileUM}{type} != BPC_FTYPE_DELETED );
+                    next if ( $a->{$fileUM}{type} != BPC_FTYPE_DELETED || $m->{files}{$fileUM} );
                     my $file = $fileUM;
                     $file                            = $m->{bpc}->fileNameMangle($fileUM) if ( $mangle );
                     $m->{files}{$fileUM}             = $a->{$fileUM};
@@ -347,13 +380,14 @@ sub dirCache
                     $m->{files}{$fileUM}{inode}     = 0;
                 }
             }
-            #
-            # Prune deleted files
-            #
-            foreach my $file ( keys(%{$m->{files}}) ) {
-                next if ( $m->{files}{$file}{type} != BPC_FTYPE_DELETED );
-                delete($m->{files}{$file});
-            }
+        }
+        #
+        # Prune deleted files.  This has to be done after all the backups are merged,
+        # since otherwise the files are added again from an earlier backup.
+        #
+        foreach my $file ( keys(%{$m->{files}}) ) {
+            next if ( $m->{files}{$file}{type} != BPC_FTYPE_DELETED );
+            delete($m->{files}{$file});
         }
     } else {
         #
@@ -402,9 +436,10 @@ sub dirCache
             my $attr = BackupPC::XS::Attrib::new($compress);
             my $attrAll;
             if ( !$attr->read($path, "attrib") ) {
-                if ( -f "$path/attrib" ) {
-                    push(@{$m->{error}}, "Can't read attribute file in $path\n");
-                }
+                #
+                # A missing directory or attrib file isn't an error
+                #
+                push(@{$m->{error}}, "Can't read attribute file in $path\n");
             } else {
                 #print(STDERR "Got attr\n");
                 my $idx = 0;

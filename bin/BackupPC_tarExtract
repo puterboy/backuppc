@@ -368,10 +368,10 @@ sub TarReadFileInfo
         foreach my $name ( keys(%$paxHdr) ) {
             if ( $name =~ /^SCHILY\.xattr\.(.*)/s ) {
                 $xattr->{$1} = $paxHdr->{$name};
-            } elsif ( $name = "SCHILY.acl.access" ) {
+            } elsif ( $name eq "SCHILY.acl.access" ) {
                 $xattr->{"user.gtar.%aacl"} = $paxHdr->{$name} if ( length($paxHdr->{$name}) );
                 delete($paxHdr->{$name});
-            } elsif ( $name = "SCHILY.acl.default" ) {
+            } elsif ( $name eq "SCHILY.acl.default" ) {
                 $xattr->{"user.gtar.%dacl"} = $paxHdr->{$name} if ( length($paxHdr->{$name}) );
                 delete($paxHdr->{$name});
             }
@@ -557,7 +557,7 @@ sub TarReadFile
             $name = "/$name" if ( $name !~ m{^/} );
             while ( length($name) > 1 ) {
                 if ( $name =~ m{/} ) {
-                    $name =~ s{(.*)/.*}{$1};
+                    $name =~ s{(.*)/.*}{$1}s;
                 } else {
                     $name = "/";
                 }
@@ -1080,7 +1080,7 @@ sub dirCacheNewFile
 
     return if ( !$Full );
 
-    if ( $path =~ m{(.*/)/*(.*)} ) {
+    if ( $path =~ m{(.*/)/*(.*)}s ) {
         $dir  = $1;
         $file = $2;
     } else {
