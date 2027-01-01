@@ -27,7 +27,11 @@ diag("Using $INC{'BackupPC/Lib.pm'}");
 require "./bin/BackupPC_gdriveAuth";
 
 my $API = "BackupPC::Xfer::GDrive::API";
-my $dir = tempdir(CLEANUP => 1);
+#
+# The space makes sure that commands shown to the user are quoted
+#
+my $dir = tempdir(CLEANUP => 1) . "/test conf";
+mkdir($dir)      || die($!);
 mkdir("$dir/pc") || die($!);
 put("config.pl", <<'CONF');
 $Conf{IncrPeriod}                  = 1;
@@ -35,7 +39,7 @@ $Conf{BackupPCNightlyPeriod}       = 1;
 $Conf{PoolSizeNightlyUpdatePeriod} = 16;
 $Conf{Language}                    = 'en';
 CONF
-put("hosts", "host dhcp user moreUsers\n" . join("", map {"$_ 0 me\n"} qw(gd new shared bad end half)));
+put("hosts", "host dhcp user moreUsers\n" . join("", map {"$_ 0 me\n"} qw(gd new shared bad end half empty)));
 
 sub put
 {
@@ -63,13 +67,14 @@ my $http;
 {
     no warnings qw(redefine once);
     *BackupPC::GDriveAuth::newApi = sub {
-        my($conf, $kind, $host) = @_;
+        my($conf, $kind, $host, $program) = @_;
         my %setting = (backup => "GDriveTokenSecret", restore => "GDriveRestoreTokenSecret");
         return $API->new(
             clientId     => $conf->{GDriveClientId},
             clientSecret => $conf->{GDriveClientSecret},
             refreshToken => $kind && $conf->{$setting{$kind}},
             host         => $host,
+            authProgram  => $program,
             http         => $http,
             sleep        => sub { },
             maxRetries   => 1,
@@ -157,8 +162,16 @@ subtest "a complete sign-in" => sub {
     #
     # First login: the browser is on this computer
     #
-    my($port, $state) = $upTo->(qr/paste it here:\n/) =~ /127\.0\.0\.1%3A(\d+).*?state=([\w-]+)/s;
+    my $shown = $upTo->(qr/paste the address here:\n/);
+    my($port, $state) = $shown =~ /127\.0\.0\.1%3A(\d+).*?state=([\w-]+)/s;
     ok($port, "sign-in address shown") || diag($output) || return;
+    like(
+        $shown,
+        qr/sign in to Google TWICE.*BACKUP \(read-only\).*RESTORE \(read\/write\)/s,
+        "both logins announced"
+    );
+    like($shown, qr/=== Sign-in 1 of 2: BACKUP \(read-only\) ===/, "the first one is named");
+    like($shown, qr/drive\.readonly/,                              "and asks for read-only access");
     my $browse = sub {
         my($path) = @_;
         my $browser = IO::Socket::INET->new("127.0.0.1:$port") || die($!);
@@ -168,14 +181,25 @@ subtest "a complete sign-in" => sub {
     };
     like($browse->("/favicon.ico"),              qr/^HTTP\/1.1 404/,             "another request is ignored");
     like($browse->("/?state=WRONG&code=EVIL"),   qr/^HTTP\/1.1 404/,             "a forged request is ignored");
-    like($browse->("/?state=$state&code=4%2F0"), qr/^HTTP\/1.1 200.*Signed in/s, "the real one is accepted");
+    like($browse->("/?state=$state&code=4%2F0"), qr/^HTTP\/1.1 200.*approved the BACKUP \(read-only\) sign-in/s,
+        "the real one is accepted");
 
     #
     # Second login: the user pastes the address, after a mistake
     #
-    ($port, $state) = $upTo->(qr/paste it here:\n/) =~ /127\.0\.0\.1%3A(\d+).*?state=([\w-]+)/s;
+    my $firstState = $state;
+    $shown = $upTo->(qr/paste the address here:\n/);
+    like(
+        $shown,
+        qr/Sign-in 1 of 2 done: the BACKUP \(read-only\) login works for me\@/,
+        "the first success is reported"
+    );
+    like($shown, qr/=== Sign-in 2 of 2: RESTORE \(read\/write\) ===/,                   "the second one is named");
+    ($port, $state) = $shown =~ /127\.0\.0\.1%3A(\d+).*?state=([\w-]+)/s;
     print($toProgram "http://example.com/\n");
     like($upTo->(qr/Paste the full address:\n/), qr/not the address of the final page/, "a wrong address is explained");
+    print($toProgram "http://127.0.0.1:$port/?state=$firstState&code=4%2F0\n");
+    like($upTo->(qr/Paste the full address:\n/), qr/from another sign-in/, "so is the address of the first sign-in");
     print($toProgram "http://127.0.0.1:$port/?state=$state&code=4%2F0X&scope=x\n");
     $upTo->(qr/\[y\/N\] /);
     print($toProgram "y\n");
@@ -184,6 +208,12 @@ subtest "a complete sign-in" => sub {
     alarm(0);
 
     is($? >> 8, 0, "success") || diag($output);
+    my($command) = $output =~ /test it with this command.*?\n\n  (\S.*)\n/s;
+    like(
+        $command // "",
+        qr{^/\S*/bin/BackupPC_gdriveAuth --conf-dir '\Q$dir\E' check gd$},
+        "complete test command shown"
+    );
     unlike($output, qr/CLIENT-SECRET|READ-LOGIN|WRITE-LOGIN/, "no secret shown");
     my $text = get("pc/gd.pl");
     is(substr($text, 0, length($BASE)), $BASE, "existing lines unchanged");
@@ -263,6 +293,61 @@ subtest "check" => sub {
 
     ($exit, $out) = run([login("read"), user("a\@x"), login("write"), user("b\@x"), @good[4, 5]], "", "check", "gd");
     like($out, qr/different Google accounts: a\@x, b\@x/, "two accounts reported");
+};
+
+subtest "sign-in texts" => sub {
+    my $plan = BackupPC::GDriveAuth::signInPlan("backup");
+    like($plan, qr/once/, "one login");
+    unlike($plan, qr/RESTORE|both/, "without a word about the other one");
+
+    my $firstCase = sub { return BackupPC::GDriveAuth::browserHelp("http://127.0.0.1:5") =~ /on (\w+) computer/ };
+    delete(local @ENV{qw(DISPLAY WAYLAND_DISPLAY SSH_CONNECTION)});
+    is(($firstCase->())[0], "ANOTHER", "no desktop: a browser elsewhere comes first");
+    $ENV{DISPLAY} = ":0";
+    is(($firstCase->())[0], "THIS", "desktop: the browser here comes first");
+    $ENV{SSH_CONNECTION} = "a b c d";
+    is(($firstCase->())[0], "ANOTHER", "ssh: a browser elsewhere comes first");
+    my $help = BackupPC::GDriveAuth::browserHelp("http://127.0.0.1:5");
+    like($help, qr/$_ computer/, "case '$_' is explained") foreach ( "THIS", "ANOTHER" );
+};
+
+subtest "the shown command works in a shell" => sub {
+    my $program = BackupPC::GDriveAuth::programCommand({"conf-dir" => $dir});
+    my $output  = `$program check empty 2>&1`;
+    is($? >> 8, 1, "a host without a login has problems") || diag($output);
+    like($output, qr/GDriveClientId\} is not set for host 'empty'/, "the right configuration was read");
+    my($command) = $output =~ /To fix: run  (.* setup --write empty)$/m;
+    is($command, "$program setup --write empty", "the way to fix it has the folder too");
+    like(
+        BackupPC::GDriveAuth::programCommand({"conf-dir" => "/it's"}),
+        qr{ --conf-dir '/it'\\''s'$},
+        "quote in a name"
+    );
+    unlike(BackupPC::GDriveAuth::programCommand({}), qr/conf-dir/, "no folder unless one was given");
+};
+
+subtest "configuration that can't be read" => sub {
+    my $read = sub {
+        my($opt) = @_;
+        eval { BackupPC::GDriveAuth::readConfig($opt, "gd", 1) };
+        return $@;
+    };
+    like($read->({"conf-dir" => "$dir/none"}), qr/There is no .*none\/config\.pl/, "no such folder");
+    like($read->({}), qr/is not installed.*add  --conf-dir/s, "no folder given, and not installed")
+      if ( BackupPC::GDriveAuth->INSTALLED_CONF_DIR =~ /^__/ );
+
+    plan(skip_all => "root can read everything") if ( $> == 0 );
+    my $me = getpwuid($>);
+    chmod(0, $dir) || die($!);
+    my $message = $read->({"conf-dir" => $dir});
+    chmod(0700, $dir) || die($!);
+    like($message, qr/permissions of \Q$dir\E, which belongs to user '$me'/, "closed folder: the cause is named");
+    like($message, qr/run this as user '$me'/,                               "and the user to use");
+    unlike($message, qr/sudo|BackupPC user/, "and no wrong advice");
+    chmod(0, "$dir/pc/gd.pl") || die($!);
+    $message = $read->({"conf-dir" => $dir});
+    chmod(0640, "$dir/pc/gd.pl") || die($!);
+    like($message, qr/can't read .*gd\.pl.*permissions of .*gd\.pl/s, "closed host file");
 };
 
 subtest "files that are not changed" => sub {

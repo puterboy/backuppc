@@ -40,19 +40,28 @@ use FindBin;
 use lib "$FindBin::RealBin/../lib";
 
 use Data::Dumper;
+use Errno qw(ENOENT);
 use Fcntl qw(:DEFAULT :mode);
-use File::Copy qw(copy);
+use File::Basename qw(dirname);
+use File::Spec;
 use Getopt::Long qw(GetOptionsFromArray);
 use IO::Handle;
 use IO::Select;
 use IO::Socket::INET;
 use JSON::PP;
 use Pod::Usage;
+use Sys::Hostname qw(hostname);
 
 use BackupPC::Lib;
 use BackupPC::Xfer::GDrive::API;
 
 my $API = "BackupPC::Xfer::GDrive::API";
+
+#
+# The installed BackupPC's config folder and user
+#
+use constant INSTALLED_CONF_DIR => '__CONFDIR__';         # updated by configure.pl
+use constant INSTALLED_USER     => '__BACKUPPCUSER__';    # updated by configure.pl
 
 #
 # Exit codes
@@ -80,13 +89,15 @@ my %LOGIN = (
     backup => {
         setting => "GDriveTokenSecret",
         scope   => $API->SCOPE_READ,
-        purpose => "BACKUP login: BackupPC can read your Drive but cannot change it",
+        label   => "BACKUP (read-only)",
+        purpose => "BackupPC can read your Drive with this login, but can never change it.",
     },
     restore => {
         setting => "GDriveRestoreTokenSecret",
         scope   => $API->SCOPE_WRITE,
-        purpose => "RESTORE login: BackupPC can change and delete anything in your Drive.\n"
-          . "It is used only when you start a restore",
+        label   => "RESTORE (read/write)",
+        purpose => "BackupPC can change and delete anything in your Drive with this login.\n"
+          . "It is used only when you restore files to Drive.",
     },
 );
 
@@ -114,6 +125,8 @@ sub main
         qw(help|h backup-only restore-only write=s client-file=s port=i conf-dir=s yes|y))
       || return usage();
     return usage(EXIT_OK) if ( $opt{help} );
+
+    $opt{program} = programCommand(\%opt);
 
     my $command = shift(@args) // return usage();
     my %commands = (
@@ -156,12 +169,14 @@ sub setup
     my %new = (GDriveClientId => $clientId, GDriveClientSecret => $clientSecret);
 
     my @kinds = $opt->{"backup-only"} ? ("backup") : $opt->{"restore-only"} ? ("restore") : ("backup", "restore");
-    my $account;
+    print(signInPlan(@kinds));
+    my($account, $number);
     foreach my $kind ( @kinds ) {
-        my $api = newApi(\%new, undef, $host);
-        $new{$LOGIN{$kind}{setting}} = signIn($opt, $api, $kind);
+        my $step = @kinds > 1 ? "Sign-in " . ++$number . " of " . @kinds : "Sign-in";
+        my $api = newApi(\%new, undef, $host, $opt->{program});
+        $new{$LOGIN{$kind}{setting}} = signIn($opt, $api, $kind, $step);
         my $user = $api->account || die($api->error->{message} . "\n");
-        print("Signed in as $user->{emailAddress}.\n");
+        print("\n$step done: the $LOGIN{$kind}{label} login works for $user->{emailAddress}.\n");
 
         #
         # A backup of one account must not be restored into another by mistake
@@ -181,7 +196,8 @@ sub setup
     $new{XferMethod}      = "gdrive";
     $new{ClientNameAlias} = "www.googleapis.com";
     writeConfig($opt, $config, \%new) || return;
-    print("Next, test it:  BackupPC_gdriveAuth check $host\n");
+    print(  "\nNext, test it with this command, as the same user.  It changes nothing:\n\n"
+          . "  $opt->{program} check $host\n");
     return;
 }
 
@@ -197,7 +213,7 @@ sub addShare
     die("The share name must not be empty or contain '/' or control characters.\n")
       if ( $name eq "" || $name =~ m{[/\x00-\x1f\x7f]} );
     my $id = folderId($address);
-    my $api = newApi($conf, "backup", $host);
+    my $api = newApi($conf, "backup", $host, $opt->{program});
 
     my $folder = $api->item($id) || die($api->error->{message} . "\n");
     die("'" . text($folder->{name}) . "' is not a folder.\n") if ( $folder->{mimeType} ne $API->FOLDER_TYPE );
@@ -251,7 +267,7 @@ sub check
             print("-        no restore login, so files can't be restored directly to Drive\n");
             next;
         }
-        my $api = newApi($conf, $kind, $host);
+        my $api = newApi($conf, $kind, $host, $opt->{program});
         my $user = $api->account;
         if ( !$user ) {
             $report->(0, "$kind login: " . $api->error->{message});
@@ -264,7 +280,7 @@ sub check
             $enough
             ? "$kind login works, for $user->{emailAddress}"
             : "the $kind login does not have the access it needs.\n"
-              . "To fix: run  BackupPC_gdriveAuth setup --$kind-only --write $host"
+              . "To fix: run  $opt->{program} setup --$kind-only --write $host"
         );
         print("-        the backup login can also change your Drive; a read-only one is safer\n")
           if ( $kind eq "backup" && $api->hasScope($API->SCOPE_WRITE) );
@@ -301,17 +317,19 @@ sub check
 
 #
 # Create the object that talks to Google.  $kind selects the saved login, or
-# is undef before the first sign-in.  Tests replace this function.
+# is undef before the first sign-in, and $program is this program's command
+# line for messages.  Tests replace this function.
 #
 sub newApi
 {
-    my($conf, $kind, $host) = @_;
+    my($conf, $kind, $host, $program) = @_;
 
     return $API->new(
         clientId     => $conf->{GDriveClientId},
         clientSecret => $conf->{GDriveClientSecret},
         refreshToken => defined($kind) ? $conf->{$LOGIN{$kind}{setting}} : undef,
-        host => $host // "<host>",
+        host        => $host // "<host>",
+        authProgram => $program,
         timeout    => 60,
         maxRetries => 3,
         log        => sub { print(STDERR "$_[0]\n") },
@@ -350,15 +368,59 @@ sub askClient
 }
 
 #
+# Return the explanation that is shown before the first sign-in
+#
+sub signInPlan
+{
+    my(@kinds) = @_;
+    my $plan =
+      @kinds > 1
+      ? "\nYou will sign in to Google TWICE, because BackupPC keeps two separate logins:\n"
+      : "\nYou will sign in to Google once, for this login:\n";
+
+    foreach my $kind ( @kinds ) {
+        (my $purpose = $LOGIN{$kind}{purpose}) =~ s/^/    /mg;
+        $plan .= "\n  $LOGIN{$kind}{label}\n$purpose\n";
+    }
+    $plan .= "\nUse the same Google account both times.\n" if ( @kinds > 1 );
+    return $plan;
+}
+
+#
+# Return what the user will see at the end of a sign-in, which depends on
+# where the browser is.  This program cannot know that, so both cases are
+# always explained, with the more likely one first.
+#
+sub browserHelp
+{
+    my($redirectUri) = @_;
+    my($name) = split(/\./, hostname());
+    my $here = <<EOF;
+  If the browser is on THIS computer ($name):
+      The last page says that the sign-in was approved, and this program continues by itself.
+EOF
+    my $elsewhere = <<EOF;
+  If the browser is on ANOTHER computer or phone:
+      The last page does not load.  That is normal, and the sign-in still worked.
+      Copy the full address of that page, which starts with $redirectUri
+      and paste it below.
+EOF
+    my $hasDesktop = ($ENV{DISPLAY} || $ENV{WAYLAND_DISPLAY}) && !$ENV{SSH_CONNECTION};
+    return $hasDesktop ? "$here\n$elsewhere" : "$elsewhere\n$here";
+}
+
+#
 # Let the user sign in with a browser, and return the login to save.
 #
 # Google sends the browser to an address on this computer, where this program
 # is listening.  If the browser is on another computer, that page fails to
 # load, but its address has all we need, so the user can paste it here.
 #
+# $step is how to name this sign-in to the user, such as "Sign-in 1 of 2".
+#
 sub signIn
 {
-    my($opt, $api, $kind) = @_;
+    my($opt, $api, $kind, $step) = @_;
     my $listener = IO::Socket::INET->new(
         Listen    => 5,
         LocalAddr => "127.0.0.1",
@@ -375,18 +437,21 @@ sub signIn
         state       => $state,
         verifier    => $verifier,
     );
+    my $help = browserHelp($redirectUri);
     print(<<EOF);
 
-$LOGIN{$kind}{purpose}.
+=== $step: $LOGIN{$kind}{label} ===
 
-1. Open this address in a browser, sign in, and allow access:
+Open this address in any browser, on this computer or another one.  It is for this sign-in only:
 
 $url
 
-2. If the browser is on this computer, that is all.  Otherwise it ends at a page that does not load.
-   Copy the full address of that page, which starts with $redirectUri, and paste it here:
+Sign in and allow access.  What happens then depends on where the browser is:
+
+$help
+Waiting for the browser.  Or paste the address here:
 EOF
-    my $code = waitForCode($listener, $state);
+    my $code = waitForCode($listener, $state, $LOGIN{$kind}{label});
     close($listener);
 
     my $login = $api->exchangeCode(code => $code, verifier => $verifier, redirectUri => $redirectUri)
@@ -399,11 +464,11 @@ EOF
 
 #
 # Wait until the browser connects or the user pastes the address, and return
-# the code in it
+# the code in it.  $label names the login in the browser.
 #
 sub waitForCode
 {
-    my($listener, $state) = @_;
+    my($listener, $state, $label) = @_;
     my $select = IO::Select->new($listener, \*STDIN);
     my $end = time() + SIGN_IN_TIME;
 
@@ -412,7 +477,7 @@ sub waitForCode
             if ( $handle == $listener ) {
                 my $browser = $listener->accept || next;
                 my($code, $problem) = codeFromAddress(readRequest($browser), $state);
-                answerBrowser($browser, $code, $problem);
+                answerBrowser($browser, $label, $code, $problem);
                 return $code if ( defined($code) );
                 die("Google sign-in failed: $problem\n") if ( ($problem // "") =~ /^Google/ );
                 next;
@@ -466,7 +531,7 @@ sub codeFromAddress
         $value{$name} = $value;
     }
     return (undef, "That is not the address of the final page.")     if ( !defined($value{state}) );
-    return (undef, "That address belongs to another sign-in.")       if ( $value{state} ne $state );
+    return (undef, "That address is from another sign-in.  Open the newest address shown above.")       if ( $value{state} ne $state );
     return (undef, "Google reported '" . text($value{error}) . "'.") if ( defined($value{error}) );
     return (undef, "That address is incomplete.")                    if ( ($value{code} // "") eq "" );
     return ($value{code}, undef);
@@ -478,10 +543,10 @@ sub codeFromAddress
 #
 sub answerBrowser
 {
-    my($browser, $code, $problem) = @_;
+    my($browser, $label, $code, $problem) = @_;
     my($status, $text) =
-        defined($code)        ? ("200 OK", "Signed in. You can close this page and return to BackupPC_gdriveAuth.")
-      : $problem =~ /^Google/ ? ("200 OK", "Sign-in failed. Return to BackupPC_gdriveAuth for the reason.")
+        defined($code)        ? ("200 OK", "Google approved the $label sign-in. Close this page and return to the program.")
+      : $problem =~ /^Google/ ? ("200 OK", "The $label sign-in failed. Return to the program for the reason.")
       :                         ("404 Not Found", "Not found.");
 
     local $SIG{PIPE} = "IGNORE";    # the browser may have gone away
@@ -541,10 +606,19 @@ sub readConfig
     $host = lc($host);    # as BackupPC does
 
     die("'$host' is not a valid host name.\n") if ( $host !~ /^[\w-][\w.-]*$/ || $host eq "config" );
-    my $confDir = $opt->{"conf-dir"};
-    my $bpc = BackupPC::Lib->new("", "$FindBin::RealBin/..", $confDir // "", defined($confDir) || $readOnly || $> == 0)
-      || die("Can't read BackupPC's configuration.  This program must run as the BackupPC user, for example with\n"
-          . "sudo -u backuppc BackupPC_gdriveAuth ...\n");
+    my $confDir = $opt->{"conf-dir"} // INSTALLED_CONF_DIR;
+    die(    "This copy of BackupPC is not installed, so it does not know where the configuration is.\n"
+          . "To fix: add  --conf-dir <folder>  with the folder that has the config.pl to use.\n")
+      if ( $confDir =~ /^__/ );
+    die("There is no $confDir/config.pl.\nTo fix: check the folder given with --conf-dir.\n")
+      if ( !isReadable("$confDir/config.pl") );
+
+    my $isTest = defined($opt->{"conf-dir"});
+    my $bpc = BackupPC::Lib->new("", "$FindBin::RealBin/..", $isTest ? $confDir : "", $isTest || $readOnly || $> == 0)
+      || die("Can't use BackupPC's configuration, for the reason shown above.\n"
+          . "If it says \"Wrong user\", run this with  sudo -u "
+          . INSTALLED_USER
+          . "  in front.\n");
     die("BackupPC has no host '$host'.  Add it first, on the web page \"Edit Hosts\".\n")
       if ( !$bpc->HostInfoRead($host)->{$host} );
 
@@ -557,7 +631,7 @@ sub readConfig
     }
 
     my %config = (path => $path, text => "", main => {$bpc->Conf});
-    if ( -e $path ) {
+    if ( isReadable($path) ) {
         open(my $fh, "<:raw", $path) || die("Can't read $path: $!\n");
         $config{text} = do { local($/); <$fh> }
           // "";
@@ -566,6 +640,31 @@ sub readConfig
     }
     $config{conf} = evalConfig($config{text}, $config{main}, $path);
     return \%config;
+}
+
+#
+# Return true if this user can read the file, and false if there is no such
+# file.  If it is not allowed, die with a message that says who can read it.
+#
+sub isReadable
+{
+    my($file) = @_;
+
+    return 1 if ( open(my $fh, "<", $file) );
+    return 0 if ( $! == ENOENT );
+    my $why = $!;
+
+    #
+    # A folder that this user cannot enter hides everything below it, so the
+    # first thing that can be seen, going up, is what stops us
+    #
+    my $blocker = File::Spec->rel2abs($file);
+    $blocker = dirname($blocker) while ( !lstat($blocker) && $blocker ne "/" );
+    my $owner = getpwuid((lstat($blocker))[4]) // "the owner of $blocker";
+    my $me = getpwuid($>) // $>;
+    die(    "User '$me' can't read $file: $why.\n"
+          . "The reason is the permissions of $blocker, which belongs to user '$owner'.\n"
+          . "To fix: run this as user '$owner'.\n");
 }
 
 #
@@ -749,6 +848,25 @@ sub text
 }
 
 #
+# Return the command that runs this program in the same way again, ready to
+# paste into a shell.  Messages use it, because without --conf-dir the same
+# command would use another configuration.
+#
+sub programCommand
+{
+    my($opt) = @_;
+    my @words = (File::Spec->rel2abs(__FILE__));
+
+    push(@words, "--conf-dir", File::Spec->rel2abs($opt->{"conf-dir"})) if ( defined($opt->{"conf-dir"}) );
+    foreach my $word ( @words ) {
+        next if ( $word =~ m{^[\w./+:,\@-]+$} );
+        $word =~ s/'/'\\''/g;
+        $word = "'$word'";
+    }
+    return join(" ", @words);
+}
+
+#
 # Show the help text, or for a mistake only its first part, and return the
 # exit code
 #
@@ -798,9 +916,24 @@ You need a Google client of your own first. It is free, and F<GDRIVE-SETUP.md> e
 
 =item B<setup>
 
-Signs in to Google twice: once for the backup login, which can only read your Drive, and once for the restore login,
-which can also change it. With B<--write>, the settings are saved for that host. Without it, they are printed, including
-the secrets.
+Signs in to Google twice, because BackupPC keeps two separate logins: first the B<backup> login, which is read-only, and
+then the B<restore> login, which is read/write. Each sign-in has its own address to open. With B<--write>, the settings
+are saved for that host. Without it, they are printed, including the secrets.
+
+The server needs no browser. You can open the address in a browser on any computer or phone:
+
+=over 4
+
+=item *
+
+If the browser is on the same computer as this program, the program continues by itself.
+
+=item *
+
+If it is on another one, the last page does not load. That is normal. Copy its full address, which starts with
+C<http://127.0.0.1:>, and paste it into the program.
+
+=back
 
 =item B<add-share> I<host> I<name> I<address>
 
@@ -827,7 +960,7 @@ may share it.
 
 =item B<--backup-only>, B<--restore-only>
 
-Sign in for one of the two logins only.
+Sign in for one of the two logins only: the read-only one for backups, or the read/write one for restores.
 
 =item B<--client-file> I<file>
 
@@ -846,7 +979,8 @@ Do not ask before saving.
 
 =item B<--conf-dir> I<folder>
 
-Use another BackupPC config folder, for testing.
+Use another BackupPC config folder, for testing. Give it with every command, including B<check>, and run the program as
+the user who owns that folder, not as the BackupPC user.
 
 =back
 

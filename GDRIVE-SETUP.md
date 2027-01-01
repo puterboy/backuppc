@@ -9,6 +9,8 @@ Google changes its console often. The steps were checked against Google's help p
 
 **In short:** create a Personal app (steps 1 and 3 to 6), enable the Drive API (step 2), then run `BackupPC_gdriveAuth setup --write <host>` (step 7).
 
+**Already have a Google client,** for example one you made for rclone? See [Using an existing client](#using-an-existing-client), then go to step 7.
+
 ## 1. Create a project
 
 A project is the container for your app.
@@ -76,6 +78,17 @@ Personal and Internal apps have no such status, and need nothing here.
 
 **Google shows the secret only this once.** If you lose it, add a new secret under **Clients**.
 
+### Using an existing client
+
+A client ID and secret made for another program, such as rclone, also work here. You need no file: leave out `--client-file` in step 7 and enter both when asked.
+
+- The client must be of the type **Desktop app**, in a project where the Drive API is enabled (step 2).
+- If its app is still in "Testing", add the account under **Audience**, **Test users**, and expect to sign in again every 7 days (step 5).
+- It does not matter what the other program may do in your Drive. Each sign-in asks for its own access, so the backup login is still read-only. The other program's login is not used or changed.
+- Both programs share one request limit, so heavy use of one can slow the other. Removing the app's access (step 9), or deleting the client, stops both.
+
+A client of its own for BackupPC avoids the last point.
+
 ## 7. Sign in
 
 Copy the downloaded file to the BackupPC server and run this there, with your own host name instead of `gdrive-api`:
@@ -88,11 +101,23 @@ The BackupPC user must be able to read that file. If you leave out `--client-fil
 
 The host must already exist in BackupPC (web page "Edit Hosts"), and needs a config file of its own, not a symbolic link to another host's.
 
-The program shows a long address. Open it in a browser, sign in with the account from step 1, and allow access. You do this twice, once for each login.
+You sign in **twice**, because there are two separate logins (step 4). The program names each one:
 
-- **Browser on the server itself:** the program continues by itself.
-- **Browser on another computer:** the last page fails to load. That is expected. Copy its full address, which starts with `http://127.0.0.1:`, and paste it
-  into the program. The address contains a one-time code, so do not post it anywhere.
+| | Login | Access |
+|---|---|---|
+| Sign-in 1 of 2 | BACKUP | read-only |
+| Sign-in 2 of 2 | RESTORE | read/write |
+
+With `--backup-only` or `--restore-only` there is just one.
+
+Each time, the program shows a long address. Open it in a browser, sign in with the account from step 1, and allow access. The second sign-in has a new address; the
+first one cannot be used again.
+
+**The server needs no browser or desktop.** Any browser on any computer or phone will do. What happens at the end depends on where it is:
+
+- **Browser on the same computer as this program:** the last page says that the sign-in was approved, and the program continues by itself.
+- **Browser on another computer or phone:** the last page does not load. That is normal, and the sign-in still worked. Copy the page's full address, which starts with
+  `http://127.0.0.1:`, and paste it into the program. The address contains a one-time code, so do not post it anywhere.
 
 If Google shows an "unverified app" warning for your own External app, choose **Advanced** and continue.
 
@@ -104,7 +129,10 @@ You then see the settings, with the secrets hidden, and are asked before they ar
 sudo -u backuppc /usr/share/backuppc/bin/BackupPC_gdriveAuth check gdrive-api
 ```
 
-This tests both logins and every share, and changes nothing.
+This tests both logins and every share, and changes nothing. `setup` also shows this command when it is done.
+
+If you used `--conf-dir` in step 7 to try this with a separate configuration folder, give the same `--conf-dir` here, and run both commands as the user who owns that
+folder, without `sudo -u backuppc`.
 
 `setup --write` saves these settings in the host's config file, usually `/etc/backuppc/pc/<host>.pl`. You can also add them by hand:
 
@@ -144,6 +172,9 @@ sudo -u backuppc /usr/share/backuppc/bin/BackupPC_gdriveAuth add-share gdrive-ap
 | "is a symbolic link" | Give the host a config file of its own |
 | "could not look up Google's address" | Check the server's network connection and DNS |
 | "the connection was not secure" | Check the server's clock, and install or update the `ca-certificates` package |
+| "can't read ... config.pl" | The message names the user to run the command as |
+| "This copy of BackupPC is not installed" | Add `--conf-dir` with your configuration folder |
+| "That address is from another sign-in" | Open the newest address that the program shows |
 | "BackupPC has no host" | Add the host on the web page "Edit Hosts" first |
 
 Accounts in Google's Advanced Protection Program may not allow apps like this one. Google Workspace administrators can also block them.

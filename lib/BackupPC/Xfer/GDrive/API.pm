@@ -118,19 +118,20 @@ my %ACTION = (
 );
 
 #
-# Why a request failed and how to fix it, by reason.  %h becomes the host.
+# Why a request failed and how to fix it, by reason.  %h becomes the host, and
+# %p the program that signs in.
 #
 my %HELP = (
     invalid_client => "the client ID or client secret is wrong.\n"
       . "To fix: check \$Conf{GDriveClientId} and \$Conf{GDriveClientSecret} for host '%h' against the Google Cloud"
       . " console.",
     invalid_grant => "the saved login for host '%h' has expired or was revoked.\n"
-      . "To fix: run  BackupPC_gdriveAuth setup --write %h  and sign in again.\n"
+      . "To fix: run  %p setup --write %h  and sign in again.\n"
       . "If this happens every 7 days, your Google app is in \"Testing\" status.  See GDRIVE-SETUP.md, step 5.",
     accessNotConfigured => "the Google Drive API is not enabled for your Google Cloud project.\n"
       . "To fix: enable it as in GDRIVE-SETUP.md, step 2, and wait a few minutes.",
     insufficientPermissions => "the saved login for host '%h' does not have the access level this needs.\n"
-      . "To fix: run  BackupPC_gdriveAuth setup --write %h  and allow everything Google asks about.",
+      . "To fix: run  %p setup --write %h  and allow everything Google asks about.",
     quotaExceeded => "a Google usage limit was reached.\nTo fix: try again tomorrow, when Google resets its limits.",
     storageQuotaExceeded => "the Google account has no storage space left.\nTo fix: free some space, then try again.",
     lookup      => "this server could not look up Google's address.\nTo fix: check its network connection and DNS.",
@@ -153,6 +154,7 @@ $HELP{unauthorized_client}             = $HELP{invalid_client};
 #   clientId, clientSecret  the Google OAuth client
 #   refreshToken            the saved login; not needed for exchangeCode()
 #   host                    BackupPC host name, used in messages
+#   authProgram             how to start BackupPC_gdriveAuth, used in messages
 #   timeout                 seconds without data before a try fails (300)
 #   maxRetries              retries after a temporary error (8)
 #   log                     function that gets a message about each retry
@@ -164,7 +166,8 @@ sub new
 {
     my($class, %args) = @_;
     my $api = bless {
-        host       => "<host>",
+        host        => "<host>",
+        authProgram => "BackupPC_gdriveAuth",
         timeout    => 300,
         maxRetries => 8,
         log        => sub { },
@@ -314,7 +317,7 @@ sub _accessToken
         next if ( defined($api->{$field}) && $api->{$field} ne "" );
         return $api->_fail("stop", "missingSetting", 0,
                 "Google Drive login failed: $needed{$field} is not set for host '$api->{host}'.\n"
-              . "To fix: run  BackupPC_gdriveAuth setup --write $api->{host}");
+              . "To fix: run  $api->{authProgram} setup --write $api->{host}");
     }
     $api->_requestToken(refresh_token => $api->{refreshToken}, grant_type => "refresh_token") || return;
     return $api->{accessToken};
@@ -489,6 +492,7 @@ sub _request
             $action = "stop" if ( $action eq "retry" );
             my $why = $HELP{$reason} // "Google's answer was: $detail";
             $why =~ s/%h/$api->{host}/g;
+            $why =~ s/%p/$api->{authProgram}/g;
             $why =~ s/\n/  (Details: $detail)\n/ if ( $HELP{$reason} && $detail ne "" );
             return $api->_fail($action, $reason, $response->{status}, "$what failed: $why");
         }
